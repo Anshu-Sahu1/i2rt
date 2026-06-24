@@ -553,11 +553,14 @@ class MotorChainRobot(Robot):
         self._commands = JointCommands.init_all_zero(len(self.motor_chain))
         kp = joint_state.get("kp", self._kp)
         kd = joint_state.get("kd", self._kd)
+        tau = joint_state.get("torques")  # optional feed-forward torque (hybrid force control)
         with self._command_lock:
             self._commands.pos = self.remapper.to_robot_joint_pos_space(pos)
             self._commands.vel = self.remapper.to_robot_joint_vel_space(vel)
             self._commands.kp = kp
             self._commands.kd = kd
+            if tau is not None:
+                self._commands.torques = np.asarray(tau, dtype=float)
 
     def zero_torque_mode(self) -> None:
         logging.info(f"Entering zero_torque_mode for {self}")
