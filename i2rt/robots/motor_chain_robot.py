@@ -93,6 +93,15 @@ class MotorChainRobot(Robot):
         pinned_cpu: int | None = None,
         joint_state_saver_factory: Optional[Callable[[], Any]] = None,
         set_realtime_and_pin_callback: Optional[Callable[[int], None]] = None,
+        # --- hybrid position/force control law (see command_joint_state) -----------
+        # Each joint blends a position PD law and a force law by a per-joint weight w in
+        # [0,1] (w = position fraction; 1 - w = force fraction). The force law is a PI
+        # controller on torque error (desired - measured) with output slew-rate limiting,
+        # run per-tick in update(). Defaults below are starting points to tune on hardware.
+        force_kp: float = 1.0,  # PI proportional gain (Nm output per Nm torque error)
+        force_ki: float = 5.0,  # PI integral gain (1/s)
+        force_integral_clamp: float = 2.0,  # anti-windup clamp on the integral term (Nm)
+        force_ramp_rate: float = 10.0,  # output slew-rate limit (Nm/s)
     ) -> None:
         # Set up CPU pinning and real-time scheduling if requested
         if pinned_cpu is not None and set_realtime_and_pin_callback is not None:
@@ -194,6 +203,22 @@ class MotorChainRobot(Robot):
         assert len(self._coulomb_friction) == len(motor_chain), (
             f"coulomb_friction length {len(self._coulomb_friction)} != motor_chain length {len(motor_chain)}"
         )
+
+        # --- hybrid position/force control state ---------------------------------
+        # Per-joint blend weight (position fraction) and force setpoint, plus the PI
+        # controller state. weight == 1 everywhere -> pure position control, identical
+        # to before. update() owns the integral / prev-output mutation; command_*()
+        # only set the weight + setpoint (under _command_lock).
+        _n_joints = len(motor_chain)
+        self._force_kp = float(force_kp)
+        self._force_ki = float(force_ki)
+        self._force_integral_clamp = float(force_integral_clamp)
+        self._force_ramp_rate = float(force_ramp_rate)
+        self._force_weight = np.ones(_n_joints)  # position fraction w per joint (1 = pure position)
+        self._force_setpoint = np.zeros(_n_joints)  # desired joint torque (PI setpoint), Nm
+        self._force_integral = np.zeros(_n_joints)
+        self._force_prev_output = np.zeros(_n_joints)
+        self._force_last_t = time.time()
 
         self._joint_limits: Optional[np.ndarray] = None
         if xml_path is not None:
@@ -345,7 +370,45 @@ class MotorChainRobot(Robot):
         """
         with self._command_lock:
             joint_commands = copy.deepcopy(self._commands)
+            w = np.clip(self._force_weight, 0.0, 1.0)
+            tau_d = self._force_setpoint.copy()
         with self._state_lock:
+            # --- hybrid position/force blend (per-joint weight w) ------------------
+            # Position-controlled fraction: scale the PD gains by w. Force-controlled
+            # fraction (1 - w): a PI controller drives measured joint torque toward the
+            # desired setpoint, with output slew-rate limiting, added as feed-forward.
+            # The motor's onboard law then computes  w*[kp*e_q + kd*e_qdot] + (1-w)*tau_force,
+            # i.e. the selection-matrix combination, instead of summing both on a joint.
+            if np.any(w < 1.0):
+                active = w < 1.0
+                now = time.time()
+                dt = now - self._force_last_t
+                self._force_last_t = now
+                if not (0.0 < dt < 0.1):
+                    dt = 0.0  # first tick / stall: hold (no integral or ramp step this cycle)
+                err = tau_d - self._joint_state.eff
+                self._force_integral[active] = np.clip(
+                    self._force_integral[active] + self._force_ki * err[active] * dt,
+                    -self._force_integral_clamp,
+                    self._force_integral_clamp,
+                )
+                u_raw = self._force_kp * err + self._force_integral
+                max_step = self._force_ramp_rate * dt
+                if max_step > 0.0:
+                    u = self._force_prev_output + np.clip(u_raw - self._force_prev_output, -max_step, max_step)
+                else:
+                    u = self._force_prev_output.copy()
+                # Keep non-force joints' controller state clean (no windup / carry-over).
+                self._force_integral[~active] = 0.0
+                u[~active] = 0.0
+                self._force_prev_output = u
+                joint_commands.kp = np.asarray(joint_commands.kp, dtype=float) * w
+                joint_commands.kd = np.asarray(joint_commands.kd, dtype=float) * w
+                joint_commands.torques = joint_commands.torques + (1.0 - w) * u
+            elif self._force_integral.any() or self._force_prev_output.any():
+                self._force_integral[:] = 0.0
+                self._force_prev_output[:] = 0.0
+
             g = self._compute_gravity_compensation(self._joint_state)
             friction_comp = self._coulomb_friction * np.sign(self._joint_state.vel)
             motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp
@@ -541,6 +604,9 @@ class MotorChainRobot(Robot):
             self._commands.pos = self.remapper.to_robot_joint_pos_space(pos)
             self._commands.kp = self._kp
             self._commands.kd = self._kd
+            # Pure position control: disable the hybrid force law (update() resets PI state).
+            self._force_weight = np.ones(len(self.motor_chain))
+            self._force_setpoint = np.zeros(len(self.motor_chain))
 
     def command_joint_state(self, joint_state: Dict[str, np.ndarray]) -> None:
         """Command the leader robot to a given state.
@@ -553,14 +619,24 @@ class MotorChainRobot(Robot):
         self._commands = JointCommands.init_all_zero(len(self.motor_chain))
         kp = joint_state.get("kp", self._kp)
         kd = joint_state.get("kd", self._kd)
-        tau = joint_state.get("torques")  # optional feed-forward torque (hybrid force control)
+        # Hybrid position/force control. Optional keys:
+        #   "torques": per-joint desired torque (Nm) -- the SETPOINT the force law tracks
+        #              (closed-loop on measured torque), NOT a raw feed-forward.
+        #   "weight":  per-joint position fraction w in [0,1] (1 - w = force fraction).
+        # The PI + ramp force law runs per-tick in update(); here we just store setpoints.
+        # Omitting both leaves w = 1 everywhere -> pure position control (unchanged).
+        torques = joint_state.get("torques")
+        weight = joint_state.get("weight")
+        n = len(self.motor_chain)
         with self._command_lock:
             self._commands.pos = self.remapper.to_robot_joint_pos_space(pos)
             self._commands.vel = self.remapper.to_robot_joint_vel_space(vel)
-            self._commands.kp = kp
-            self._commands.kd = kd
-            if tau is not None:
-                self._commands.torques = np.asarray(tau, dtype=float)
+            self._commands.kp = np.asarray(kp, dtype=float)
+            self._commands.kd = np.asarray(kd, dtype=float)
+            self._force_weight = (
+                np.clip(np.asarray(weight, dtype=float), 0.0, 1.0) if weight is not None else np.ones(n)
+            )
+            self._force_setpoint = np.asarray(torques, dtype=float) if torques is not None else np.zeros(n)
 
     def zero_torque_mode(self) -> None:
         logging.info(f"Entering zero_torque_mode for {self}")
