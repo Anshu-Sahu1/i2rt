@@ -140,6 +140,11 @@ def get_yam_robot(
     sim: bool = False,
     joint_state_saver_factory: Optional[Callable[[], Any]] = None,
     set_realtime_and_pin_callback: Optional[Callable[[int], None]] = None,
+    # Hybrid position/force control law gains (see MotorChainRobot.command_joint_state).
+    force_kp: float = 1.0,
+    force_ki: float = 5.0,
+    force_integral_clamp: float = 2.0,
+    force_ramp_rate: float = 10.0,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -278,6 +283,10 @@ def get_yam_robot(
         zero_gravity_mode=zero_gravity_mode,
         joint_state_saver_factory=joint_state_saver_factory,
         set_realtime_and_pin_callback=set_realtime_and_pin_callback,
+        force_kp=force_kp,
+        force_ki=force_ki,
+        force_integral_clamp=force_integral_clamp,
+        force_ramp_rate=force_ramp_rate,
     )
 
     if with_gripper:
